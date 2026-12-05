@@ -1235,8 +1235,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         if config.mixed_shapes and speculation is None:
             mixed_owner.scratch = mixed_owner.sampling_workspace = None
         session.register_scratch(workspaces)
-        transient_tune = transient_storage_context(core_storage)
-        with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
+        with phase(progress, "Prepare and tune kernels") as stage:
             tuning = session.tune(show_progress=progress is not None, console=stage.console)
         workspaces.release_preparation()
         scratch = s = None
