@@ -188,7 +188,7 @@ class QwenMoeWeights:
                 and tiered_packer is None
                 and layer >= 1
                 and loader.shard.world_size > 1
-                and loader.force_moe_decode_a16
+                and experts_a4_prefill
             )
             else None
         )

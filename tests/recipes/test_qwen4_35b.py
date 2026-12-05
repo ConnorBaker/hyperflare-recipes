@@ -141,7 +141,7 @@ def test_qwen4_35b_recipe_sampling_defaults_and_ranges():
     assert defaults.top_k == 20
     assert defaults.presence_penalty == 0.0
     pp_range = defaults.ranges["presence_penalty"]
-    assert (pp_range.min, pp_range.max) == (0.0, 1.5)
+    assert (pp_range.min, pp_range.max) == (0.0, 2.0)
     by_alias = {ckpt.alias: ckpt for ckpt in QWEN4_35B_RECIPE.checkpoints}
     assert set(by_alias) == {"qwen4-35b-a3b", "qwen4-35b-a3b-mxfp8", "qwen4-35b-a3b-hybrid"}
     assert by_alias["qwen4-35b-a3b"].repository == "local-inference-lab/Qwen4-35B-A3B-NVFP4"

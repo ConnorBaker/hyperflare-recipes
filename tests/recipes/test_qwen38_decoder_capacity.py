@@ -565,6 +565,10 @@ def test_qwen_replicated_row_shard_weights_gated_to_sm120(monkeypatch, cap, expe
         shard=TensorParallelShard(0, 2),
         force_moe_decode_a16=True,
         load_tensor=lambda name, *, temporary=False: f"tensor:{name}",
+        quantization={
+            f"model.language_model.layers.{layer}.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}
+            for layer in (0, 1)
+        },
         load_experts=lambda layer, scale_scratch=None: f"experts:{layer}",
     )
     moe_w = QwenMoeWeights.load(fake_loader, 1)
@@ -617,6 +621,10 @@ def test_qwen_replicated_row_shard_fail_closed_gates(monkeypatch):
             shard=TensorParallelShard(0, world),
             force_moe_decode_a16=a16,
             load_tensor=lambda name, *, temporary=False: f"tensor:{name}",
+            quantization={
+                f"model.language_model.layers.{layer}.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}
+                for layer in (0, 1)
+            },
             load_experts=lambda layer, scale_scratch=None: f"experts:{layer}",
         )
 
