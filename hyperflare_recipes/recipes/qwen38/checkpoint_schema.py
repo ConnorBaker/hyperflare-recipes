@@ -4,6 +4,7 @@
 """Stored tensor contract for the pinned Qwen3.8 Flash Next checkpoint."""
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 import importlib.metadata
 
 MODEL_ID = "nvidia/Qwen3.8-Flash-Next-FP4-Local"
@@ -128,6 +129,75 @@ def _is_compressed_tensors_map(quantization) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class PLEModeSpec:
+    """Single-source storage and export descriptor for a supported PLE quantization mode."""
+
+    quant_mode: str
+    encoding: str
+    scale_block: int
+    weight_dtype: str
+    scale_plane_dtype: str | None
+    global_scale_tensor: str
+    global_scale_dtypes: str | tuple[str, ...]
+    plane_names: tuple[str, ...]
+
+    def weight_width(self, geometry: QwenGeometry) -> int:
+        return geometry.ple_packed_width if self.quant_mode == "nvfp4_group16" else geometry.ple_embedding_width
+
+    def scale_plane_width(self, geometry: QwenGeometry) -> int | None:
+        return geometry.ple_scale_width if self.scale_plane_dtype is not None else None
+
+    def row_bytes(self, geometry: QwenGeometry) -> int:
+        return self.weight_width(geometry) + (self.scale_plane_width(geometry) or 0)
+
+
+PLE_MODE_SPECS: dict[str, PLEModeSpec] = {
+    "nvfp4_group16": PLEModeSpec(
+        quant_mode="nvfp4_group16",
+        encoding="NVFP4_E4M3_GLOBAL",
+        scale_block=16,
+        weight_dtype="U8",
+        scale_plane_dtype="F8_E4M3",
+        global_scale_tensor="weight_scale_2",
+        global_scale_dtypes="F32",
+        plane_names=("weights", "scales"),
+    ),
+    "fp8_e4m3_per_tensor": PLEModeSpec(
+        quant_mode="fp8_e4m3_per_tensor",
+        encoding="FP8_E4M3_GLOBAL",
+        scale_block=0,
+        weight_dtype="F8_E4M3",
+        scale_plane_dtype=None,
+        global_scale_tensor="weight_scale",
+        global_scale_dtypes=("BF16", "F32"),
+        plane_names=("weights",),
+    ),
+}
+
+
+def ple_mode_spec(quant_mode: str) -> PLEModeSpec:
+    spec = PLE_MODE_SPECS.get(quant_mode)
+    if spec is None:
+        raise ValueError(f"unsupported PLE quant_mode {quant_mode!r}")
+    return spec
+
+
+def ple_quant_mode(quantization=None) -> str:
+    """Resolve the b12x PLE storage mode from checkpoint quantization metadata."""
+    if quantization is None:
+        return "nvfp4_group16"
+    entry = quantization.get(f"{PLE_PREFIX}.ngram_embedding")
+    if entry is None:
+        raise ValueError(f"missing required quantization entry: {PLE_PREFIX}.ngram_embedding")
+    algo = entry.get("quant_algo")
+    if algo == "NVFP4" and entry.get("group_size") == 16 and entry.get("weight_scale_encoding") is None:
+        return "nvfp4_group16"
+    if algo == "FP8" and entry.get("group_size") is None and entry.get("weight_scale_encoding") is None:
+        return "fp8_e4m3_per_tensor"
+    raise ValueError(f"quantized_layers.{PLE_PREFIX}.ngram_embedding: unsupported PLE quantization {entry!r}")
+
+
 def _linear(prefix, rows, columns, quant=None, *, quantization=None, allow_unquantized=False):
     if quantization is not None:
         if prefix in quantization:
@@ -248,6 +318,8 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
             expert_quant = (
                 ("CSF_SLAB" if entry["weight_scale_encoding"] == "csf" else "CSF")
                 if fmt == "nvfp4_csf"
+                else "MXFP8"
+                if fmt == "mxfp8"
                 else "MXFP4"
                 if fmt == "mxfp4"
                 else "W4A16_NVFP4"
@@ -319,21 +391,15 @@ def expected_tensors(quantization=None, geometry: QwenGeometry = QWEN38_GEOMETRY
         yield f"{ple}.{norm}.weight", ple_norm, (residual,)
     for name, shape in (("layer_multipliers", (3,)), ("ngram_heads_offsets", (16,)), ("ngram_heads_vocab_sizes", (16,))):
         yield f"{PLE_PREFIX}.{name}", "I64", shape
-    ple_fp8 = (
-        quantization is not None
-        and quantization.get(f"{PLE_PREFIX}.ngram_embedding", {}).get("quant_algo") == "FP8"
-    )
-    if ple_fp8:
-        yield f"{PLE_PREFIX}.ngram_embedding.weight_scale", "BF16", (1,)
-        for i in range(geometry.ple_table_planes):
-            prefix = f"{PLE_PREFIX}.ngram_embedding.shard_{i}"
-            yield f"{prefix}.weight", "F8_E4M3", (geometry.ple_rows_per_plane, geometry.ple_embedding_width)
-    else:
-        yield f"{PLE_PREFIX}.ngram_embedding.weight_scale_2", "F32", (1,)
-        for i in range(geometry.ple_table_planes):
-            prefix = f"{PLE_PREFIX}.ngram_embedding.shard_{i}"
-            yield f"{prefix}.weight", "U8", (geometry.ple_rows_per_plane, geometry.ple_packed_width)
-            yield f"{prefix}.weight_scale", "F8_E4M3", (geometry.ple_rows_per_plane, geometry.ple_scale_width)
+    spec = ple_mode_spec(ple_quant_mode(quantization))
+    yield f"{PLE_PREFIX}.ngram_embedding.{spec.global_scale_tensor}", spec.global_scale_dtypes, (1,)
+    weight_width = spec.weight_width(geometry)
+    scale_width = spec.scale_plane_width(geometry)
+    for i in range(geometry.ple_table_planes):
+        prefix = f"{PLE_PREFIX}.ngram_embedding.shard_{i}"
+        yield f"{prefix}.weight", spec.weight_dtype, (geometry.ple_rows_per_plane, weight_width)
+        if spec.scale_plane_dtype is not None:
+            yield f"{prefix}.weight_scale", spec.scale_plane_dtype, (geometry.ple_rows_per_plane, scale_width)
 
     for i in range(27):
         prefix = f"model.visual.blocks.{i}"

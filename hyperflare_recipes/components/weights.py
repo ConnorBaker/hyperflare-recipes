@@ -800,9 +800,13 @@ class DirectWeightLoader:
                 return f"{algo.lower()}_g{group}"
             return linear_format(self.quantization, prefix)
         weight = self._sources[f"{prefix}.weight"]
-        allowed_plain = (prefix + ".weight", prefix + ".bias", prefix + ".k_scale", prefix + ".v_scale")
+        allowed_suffixes = {prefix + ".weight", prefix + ".bias"}
+        if prefix.endswith(".k_proj"):
+            allowed_suffixes.add(prefix + ".k_scale")
+        elif prefix.endswith(".v_proj"):
+            allowed_suffixes.add(prefix + ".v_scale")
         if (weight.dtype not in (torch.bfloat16, torch.float32) or weight.ndim != 2
-                or any(name.startswith(prefix + ".") and name not in allowed_plain
+                or any(name.startswith(prefix + ".") and name not in allowed_suffixes
                        for name in self._sources)):
             raise ValueError(f"{prefix}: missing quantized_layers declaration for non-plain weight storage")
         return str(weight.dtype).removeprefix("torch.")

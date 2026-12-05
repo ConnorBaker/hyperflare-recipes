@@ -9,8 +9,20 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
 
 - **Checkpoints:** `qwen3.8-flash` -> `nvidia/Qwen3.8-Flash-Next-FP4-Local`
   (95.3 GiB stored / 68.5 GiB device, TP1/2/4, 262,144-token context, 64-token
-  pages); `qwen4-35b-a3b` -> local `/data/models/Qwen4-35B-A3B-NVFP4` (32.6 GiB
-  stored / 21.9 GiB device, TP1/2/4, 1,048,576-token context, 64-token pages).
+  pages). The Qwen4 35B A3B recipe declares a 1,048,576-token context with
+  64-token pages and three pinned checkpoints:
+  - `qwen4-35b-a3b` selects `local-inference-lab/Qwen4-35B-A3B-NVFP4` with
+    calibrated NVFP4 routed experts, MXFP8 GDN and QSA projections, and
+    `FP8_E4M3_GLOBAL` PLE storage.
+  - `qwen4-35b-a3b-mxfp8` selects `eidonix/Qwen4-35B-A3B-MXFP8` with
+    MXFP8 routed experts and `FP8_E4M3_GLOBAL` PLE storage.
+  - `qwen4-35b-a3b-hybrid` selects `eidonix/Qwen4-35B-A3B-NVFP4-MXFP8-Hybrid`
+    with 12 MXFP8 routed-expert layers, 28 calibrated NVFP4 routed-expert
+    layers, and `NVFP4_E4M3_GLOBAL` PLE storage.
+  `--force-moe-decode-a16` selects W4A16 decode for calibrated NVFP4 layers in
+  mixed checkpoints. MXFP8 layers use their native A8 path.
+  `--mtp-expert-quantization nvfp4` converts fused BF16 draft experts during
+  preparation when MTP is enabled.
 - **Precision and PLE tables:** FP8 E4M3 KV pages with BF16 QSA selector keys.
   Checkpoints may store `lm_head` in BF16 or checkpoint-native MXFP8
   (`quant_algo: "MXFP8"` with `group_size: 32` or `weight_block_size: [1, 32]`);

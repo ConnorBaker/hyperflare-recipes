@@ -26,7 +26,7 @@ from ignition.preparation.checkpoint import (
 from ignition.preparation.quantization import expert_format, linear_format, quantized_layers
 
 from . import checkpoint_schema as qwen38
-from .geometry import QWEN38_GEOMETRY, QwenGeometry, geometry_for_config
+from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, QwenGeometry, geometry_for_config
 
 _FP8_SCALE_DTYPES = frozenset({None, "torch.float8_e4m3fn", "float8_e4m3fn", "fp8_e4m3"})
 _FP4_STRATEGIES = frozenset({None, "tensor_group", "group"})
@@ -588,6 +588,10 @@ def _validate_tensors(
             for layer in geometry.qsa_layers
         )
     )
+    if geometry is QWEN4_35B_GEOMETRY:
+        qsa_kv_scale_pairs += (
+            ("mtp.layers.0.self_attn.k_proj.k_scale", "mtp.layers.0.self_attn.v_proj.v_scale"),
+        )
     for k_name, v_name in qsa_kv_scale_pairs:
         has_k, has_v = k_name in unmatched, v_name in unmatched
         if has_k != has_v:

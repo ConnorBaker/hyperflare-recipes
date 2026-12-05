@@ -433,6 +433,11 @@ class QwenWeightLoader(DirectWeightLoader):
                 else self.load_linear(indexer_prefix)
             ),
         }
+        out.update(self.load_qsa_kv_scales(prefix))
+        return out
+
+    def load_qsa_kv_scales(self, prefix: str) -> dict[str, torch.Tensor]:
+        scales = {}
         k_scale_name = f"{prefix}.k_proj.k_scale"
         v_scale_name = f"{prefix}.v_proj.v_scale"
         has_k, has_v = k_scale_name in self._sources, v_scale_name in self._sources
@@ -446,8 +451,8 @@ class QwenWeightLoader(DirectWeightLoader):
                 scale = self.load_tensor(name, temporary=True).reshape(1).to(torch.float32)
                 if not bool(torch.isfinite(scale).all() and (scale > 0).all()):
                     raise CheckpointError(f"{name}: KV cache scale must be finite and positive")
-                out[key] = persistent_copy(scale)
-        return out
+                scales[key] = persistent_copy(scale)
+        return scales
 
     def load_experts(
         self, layer: int, *, expert_ids: Sequence[int] | None = None,
@@ -466,6 +471,13 @@ class QwenWeightLoader(DirectWeightLoader):
         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
         fmt, mode = expert_format(self.quantization, prefix)
         activation_options = {}
+        if fmt == "mxfp8":
+            return self.load_mxfp8_experts(
+                tuple(f"{prefix}.{expert}" for expert in ids),
+                hidden_size=g.hidden_size,
+                intermediate_size=g.moe_intermediate_size,
+                intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=32),
+            )
         if self.force_moe_decode_a16:
             if fmt not in ("nvfp4", "nvfp4_csf") or mode != "a4":
                 raise ValueError("force_moe_decode_a16 requires calibrated W4A4 NVFP4 routed experts")

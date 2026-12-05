@@ -172,6 +172,12 @@ class QwenMoeWeights:
             if tiered_packer is not None
             else loader.load_experts(layer, scale_scratch=scale_scratch)
         )
+        experts_a4_prefill = False
+        if loader.force_moe_decode_a16:
+            from ignition.preparation.quantization import expert_format
+
+            fmt, _ = expert_format(loader.quantization, f"{TEXT_PREFIX}.layers.{layer}.mlp.experts")
+            experts_a4_prefill = fmt in ("nvfp4", "nvfp4_csf")
         device = torch.device(loader.device)
         is_sm120 = device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 0)
         shared_replicated = (
@@ -190,7 +196,7 @@ class QwenMoeWeights:
             router,
             experts,
             shared,
-            experts_a4_prefill=loader.force_moe_decode_a16,
+            experts_a4_prefill=experts_a4_prefill,
             shared_replicated=shared_replicated,
             router_and_gate=router_and_gate,
         )
