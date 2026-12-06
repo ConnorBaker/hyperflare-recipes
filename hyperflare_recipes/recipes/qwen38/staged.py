@@ -410,12 +410,13 @@ def _run_layer_body(
         tiered_moe.join_pending_predict(pending, mixed)
 
     defer_pred = [None] if want_outgoing_pred else None
+    prediction_args = {} if defer_pred is None else {"pending_pred_out": defer_pred}
     moe_valid = None if is_single_row_tail else num_tokens
     out_res = residual_in if in_place_carry else None
     out_norm = normalized_in if in_place_carry else None
     if reductions_pair is None and not use_combine_only and mlp_hc.has_combine_mix_mlp:
         routed, shared_projected, shared_gate = moe.parts_runtime(
-            mixed, num_valid_tokens=moe_valid, pending_pred_out=defer_pred,
+            mixed, num_valid_tokens=moe_valid, **prediction_args,
         )
         residual, next_mixed, next_inj = mlp_hc.combine_mix_mlp_runtime(
             residual, routed, shared_projected, shared_gate, injection,
@@ -423,7 +424,7 @@ def _run_layer_body(
         carry_out = (residual, next_mixed, next_inj)
     elif reductions_pair is None and not use_combine_only and getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None:
         routed, shared_projected, shared_gate = moe.parts_runtime(
-            mixed, num_valid_tokens=moe_valid, pending_pred_out=defer_pred,
+            mixed, num_valid_tokens=moe_valid, **prediction_args,
         )
         residual, normalized = mlp_hc.combine_norm_mlp_runtime(
             residual, routed, shared_projected, shared_gate, injection,
@@ -437,11 +438,11 @@ def _run_layer_body(
             and not getattr(moe.experts, "reduces_into_shared", False)
         ):
             routed, shared = moe(
-                mixed, num_valid_tokens=moe_valid, combine_output=False, pending_pred_out=defer_pred,
+                mixed, num_valid_tokens=moe_valid, combine_output=False, **prediction_args,
             )
             block = reductions_pair[1](routed, addend=shared)
         else:
-            block = moe(mixed, num_valid_tokens=moe_valid, pending_pred_out=defer_pred)
+            block = moe(mixed, num_valid_tokens=moe_valid, **prediction_args)
             if reductions_pair is not None:
                 block = reductions_pair[1](block)
         if use_combine_only:

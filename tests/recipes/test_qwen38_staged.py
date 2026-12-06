@@ -16,7 +16,7 @@ from hyperflare_recipes.components.gated_delta import GDNState
 from hyperflare_recipes.components.tiered_moe.ops import _PRED_PARAMS, register_pred_params
 from hyperflare_recipes.components.tiered_moe_offload import TIERED_MOE_NAMESPACE_KEYS
 from hyperflare_recipes.recipes.qwen38.decoder_state import PreparedResume
-from hyperflare_recipes.recipes.qwen38.staged import _ensure_rebased_gdn_state
+from hyperflare_recipes.recipes.qwen38.staged import _ensure_rebased_gdn_state, _run_layer_body
 from hyperflare_recipes.recipes.qwen38.vision_state import PreparedVisionGeneration
 
 
@@ -64,6 +64,29 @@ def test_non_moe_forwards_exclude_tiered_moe_namespace_keys():
     assert PreparedResume.compilation_namespace_exclude == TIERED_MOE_NAMESPACE_KEYS
     assert PreparedVisionGeneration.compilation_namespace_exclude == TIERED_MOE_NAMESPACE_KEYS
     assert TIERED_MOE_NAMESPACE_KEYS == ("tiered_moe_offload", "tiered_moe_weights")
+
+
+def test_resident_layer_uses_resident_moe_interface():
+    residual = torch.ones((1, 2))
+    injection = torch.ones(1)
+    attn_hc = SimpleNamespace(
+        has_combine_mix=True,
+        combine_mix_runtime=lambda state, block, inj: (state, block, inj),
+    )
+    mlp_hc = SimpleNamespace(combine_runtime=lambda state, block, inj: state + block)
+
+    def resident_moe(source, *, num_valid_tokens):
+        return source * num_valid_tokens
+
+    carry, prediction = _run_layer_body(
+        attn_hc, lambda mixed, metadata: mixed, mlp_hc, resident_moe, None, None,
+        is_qsa=True, enter_kind="mix", exit_kind="residual", use_combine_only=True,
+        is_single_row_tail=False, tokens=1, gdn=None, qsa=None, num_tokens=torch.tensor(1),
+        layer_records=None, carry=(residual, residual, injection), incoming_pred=None,
+        want_outgoing_pred=False,
+    )
+    assert prediction is None
+    assert torch.equal(carry[0], 2 * residual)
 
 
 @pytest.mark.skipif(
