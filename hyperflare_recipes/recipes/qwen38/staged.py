@@ -23,6 +23,7 @@ from ignition.preparation.scratch import bind_scratch
 from .attention import QSAMetadata
 from .decoder_state import DecoderRuntime
 from .draft_state import DRAFT_RAW_FIELDS
+from .geometry import QWEN4_35B_GEOMETRY
 from .ple import PLEMetadata
 
 
@@ -1158,6 +1159,9 @@ class _SpeculativeTailStage:
 def _decoder_can_stage(decoder) -> bool:
     return (
         getattr(decoder, "_functional_requested", False)
+        # Qwen4 mixes projection implementations across layers. Its staged
+        # cache keys do not distinguish all of those compiled bindings yet.
+        and decoder.geometry != QWEN4_35B_GEOMETRY
         and not decoder.row_shard_dma
         and not decoder.pipelined_prefill
         and decoder.layer_outputs is None

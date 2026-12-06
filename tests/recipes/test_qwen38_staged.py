@@ -16,7 +16,8 @@ from hyperflare_recipes.components.gated_delta import GDNState
 from hyperflare_recipes.components.tiered_moe.ops import _PRED_PARAMS, register_pred_params
 from hyperflare_recipes.components.tiered_moe_offload import TIERED_MOE_NAMESPACE_KEYS
 from hyperflare_recipes.recipes.qwen38.decoder_state import PreparedResume
-from hyperflare_recipes.recipes.qwen38.staged import _ensure_rebased_gdn_state, _run_layer_body
+from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY
+from hyperflare_recipes.recipes.qwen38.staged import _decoder_can_stage, _ensure_rebased_gdn_state, _run_layer_body
 from hyperflare_recipes.recipes.qwen38.vision_state import PreparedVisionGeneration
 
 
@@ -64,6 +65,11 @@ def test_non_moe_forwards_exclude_tiered_moe_namespace_keys():
     assert PreparedResume.compilation_namespace_exclude == TIERED_MOE_NAMESPACE_KEYS
     assert PreparedVisionGeneration.compilation_namespace_exclude == TIERED_MOE_NAMESPACE_KEYS
     assert TIERED_MOE_NAMESPACE_KEYS == ("tiered_moe_offload", "tiered_moe_weights")
+
+
+def test_qwen4_uses_existing_forward_compilation():
+    decoder = SimpleNamespace(_functional_requested=True, geometry=QWEN4_35B_GEOMETRY)
+    assert not _decoder_can_stage(decoder)
 
 
 def test_resident_layer_uses_resident_moe_interface():
