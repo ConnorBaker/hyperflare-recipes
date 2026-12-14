@@ -317,6 +317,7 @@ def test_hybrid_mxfp8_nvfp4_load_experts_with_force_moe_decode_a16() -> None:
     loader.geometry = QWEN4_35B_GEOMETRY
     loader.shard = TensorParallelShard(0, 1)
     loader.force_moe_decode_a16 = True
+    loader.expert_scale_compression = None
     loader._require_open = lambda: None
     loader._sources = {
         f"model.language_model.layers.16.mlp.experts.{e}.{proj}.{suffix}": torch.tensor(1.0, dtype=torch.float32)
@@ -354,11 +355,11 @@ def test_qwen_moe_weights_load_gates_experts_a4_prefill_by_layer_format() -> Non
             "model.language_model.layers.0.mlp.experts": {"quant_algo": "MXFP8", "group_size": 32},
             "model.language_model.layers.16.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
         },
-        load_tensor=lambda _name: torch.zeros(1),
+        load_tensor=lambda _name, *, temporary=False: torch.zeros(1),
         load_experts=lambda _layer, scale_scratch=None: "prepared_experts",
     )
     orig_shared = qwen_moe.SharedExpertWeights.load
-    qwen_moe.SharedExpertWeights.load = classmethod(lambda cls, _l, _layer: "shared")
+    qwen_moe.SharedExpertWeights.load = classmethod(lambda cls, _l, _layer, *, gate: "shared")
     try:
         mxfp8_w = qwen_moe.QwenMoeWeights.load(loader, 0)
         nvfp4_w = qwen_moe.QwenMoeWeights.load(loader, 16)

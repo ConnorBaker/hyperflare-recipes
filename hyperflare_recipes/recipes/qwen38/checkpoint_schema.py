@@ -310,8 +310,8 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
     if quantization is not None and not fused_bf16_mtp:
         from ignition.preparation.quantization import expert_format
 
-        entry = quantization[f"{prefix}.experts"]
         fmt, mode = expert_format(quantization, f"{prefix}.experts")
+        entry = quantization[f"{prefix}.experts"]
         if fmt == "nvfp4" and entry.get("storage") == "compressed_tensors":
             expert_quant = "COMPRESSED_W4A16_NVFP4" if mode == "a16" else "COMPRESSED_NVFP4"
         else:
