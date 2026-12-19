@@ -339,6 +339,7 @@ def test_no_norm_launch_and_gate_from_combined_validate_operands():
 
 
 def test_decoder_can_stage_excludes_mxfp8_hc_and_sm120_skips_from_combined(monkeypatch):
+    from hyperflare_recipes.recipes.qwen38.geometry import QWEN38_GEOMETRY
     from hyperflare_recipes.recipes.qwen38.staged import _decoder_can_stage
 
     def _make_decoder(outputs_mxfp8: bool):
@@ -350,6 +351,7 @@ def test_decoder_can_stage_excludes_mxfp8_hc_and_sm120_skips_from_combined(monke
         )
         return SimpleNamespace(
             _functional_requested=True,
+            geometry=QWEN38_GEOMETRY,
             row_shard_dma=False,
             pipelined_prefill=False,
             layer_outputs=None,

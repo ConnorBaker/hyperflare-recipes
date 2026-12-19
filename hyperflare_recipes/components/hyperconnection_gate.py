@@ -13,6 +13,7 @@ from b12x.gemm import hyperconnection_gate
 from b12x.norm.hyperconnection import api as hc
 from b12x.preparation import FrozenMapping, PreparedCall
 
+from hyperflare_recipes.components import triton_block_ptr as bp
 from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
 from hyperflare_recipes.components.hyperconnection_combine import SM121_NO_NORM_RANKS
 from hyperflare_recipes.components.linear import UnquantizedProjection
@@ -60,29 +61,29 @@ def _hc_gate_bptr_4acc(
 
     m0 = pid_m * BM
     h0 = pid_n * BH
-    x_ptr = tl.make_block_ptr(X, (ROWS, R), (R, 1), (m0, 0), (BM, BK), (1, 0))
-    w0_ptr = tl.make_block_ptr(WEIGHT + 0 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
-    w1_ptr = tl.make_block_ptr(WEIGHT + 1 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
-    w2_ptr = tl.make_block_ptr(WEIGHT + 2 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
-    w3_ptr = tl.make_block_ptr(WEIGHT + 3 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
+    x_ptr = bp.make_block_ptr(X, (ROWS, R), (R, 1), (m0, 0), (BM, BK), (1, 0))
+    w0_ptr = bp.make_block_ptr(WEIGHT + 0 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
+    w1_ptr = bp.make_block_ptr(WEIGHT + 1 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
+    w2_ptr = bp.make_block_ptr(WEIGHT + 2 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
+    w3_ptr = bp.make_block_ptr(WEIGHT + 3 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
     acc0 = tl.zeros((BM, BH), dtype=tl.float32)
     acc1 = tl.zeros((BM, BH), dtype=tl.float32)
     acc2 = tl.zeros((BM, BH), dtype=tl.float32)
     acc3 = tl.zeros((BM, BH), dtype=tl.float32)
     for _ in range(R // BK):
         if CHECK_M:
-            x = tl.load(x_ptr, boundary_check=(0,), padding_option="zero")
+            x = bp.load(x_ptr, boundary_check=(0,), padding_option="zero")
         else:
-            x = tl.load(x_ptr)
-        acc0 = tl.dot(x, tl.load(w0_ptr), acc0)
-        acc1 = tl.dot(x, tl.load(w1_ptr), acc1)
-        acc2 = tl.dot(x, tl.load(w2_ptr), acc2)
-        acc3 = tl.dot(x, tl.load(w3_ptr), acc3)
-        x_ptr = tl.advance(x_ptr, (0, BK))
-        w0_ptr = tl.advance(w0_ptr, (BK, 0))
-        w1_ptr = tl.advance(w1_ptr, (BK, 0))
-        w2_ptr = tl.advance(w2_ptr, (BK, 0))
-        w3_ptr = tl.advance(w3_ptr, (BK, 0))
+            x = bp.load(x_ptr)
+        acc0 = tl.dot(x, bp.load(w0_ptr), acc0)
+        acc1 = tl.dot(x, bp.load(w1_ptr), acc1)
+        acc2 = tl.dot(x, bp.load(w2_ptr), acc2)
+        acc3 = tl.dot(x, bp.load(w3_ptr), acc3)
+        x_ptr = bp.advance(x_ptr, (0, BK))
+        w0_ptr = bp.advance(w0_ptr, (BK, 0))
+        w1_ptr = bp.advance(w1_ptr, (BK, 0))
+        w2_ptr = bp.advance(w2_ptr, (BK, 0))
+        w3_ptr = bp.advance(w3_ptr, (BK, 0))
 
     m = (m0 + tl.arange(0, BM)).to(tl.int64)
     h = h0 + tl.arange(0, BH)
@@ -140,7 +141,7 @@ def _hc_gate_bptr_4acc_mxfp8_packed(
     pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
     pid_h = (pid % num_pid_in_group) // group_size_m
 
-    x_ptr = tl.make_block_ptr(
+    x_ptr = bp.make_block_ptr(
         base=X,
         shape=(ROWS, R),
         strides=(R, 1),
@@ -148,7 +149,7 @@ def _hc_gate_bptr_4acc_mxfp8_packed(
         block_shape=(BM, BK),
         order=(1, 0),
     )
-    w0_ptr = tl.make_block_ptr(
+    w0_ptr = bp.make_block_ptr(
         base=WEIGHT,
         shape=(R, H),
         strides=(1, R),
@@ -156,7 +157,7 @@ def _hc_gate_bptr_4acc_mxfp8_packed(
         block_shape=(BK, BH),
         order=(0, 1),
     )
-    w1_ptr = tl.make_block_ptr(
+    w1_ptr = bp.make_block_ptr(
         base=WEIGHT + H * R,
         shape=(R, H),
         strides=(1, R),
@@ -164,7 +165,7 @@ def _hc_gate_bptr_4acc_mxfp8_packed(
         block_shape=(BK, BH),
         order=(0, 1),
     )
-    w2_ptr = tl.make_block_ptr(
+    w2_ptr = bp.make_block_ptr(
         base=WEIGHT + 2 * H * R,
         shape=(R, H),
         strides=(1, R),
@@ -172,7 +173,7 @@ def _hc_gate_bptr_4acc_mxfp8_packed(
         block_shape=(BK, BH),
         order=(0, 1),
     )
-    w3_ptr = tl.make_block_ptr(
+    w3_ptr = bp.make_block_ptr(
         base=WEIGHT + 3 * H * R,
         shape=(R, H),
         strides=(1, R),
@@ -186,16 +187,16 @@ def _hc_gate_bptr_4acc_mxfp8_packed(
     acc2 = tl.zeros((BM, BH), dtype=tl.float32)
     acc3 = tl.zeros((BM, BH), dtype=tl.float32)
     for _ in range(0, R, BK):
-        x = tl.load(x_ptr, boundary_check=(0,), padding_option="zero")
-        acc0 = tl.dot(x, tl.load(w0_ptr), acc0)
-        acc1 = tl.dot(x, tl.load(w1_ptr), acc1)
-        acc2 = tl.dot(x, tl.load(w2_ptr), acc2)
-        acc3 = tl.dot(x, tl.load(w3_ptr), acc3)
-        x_ptr = tl.advance(x_ptr, (0, BK))
-        w0_ptr = tl.advance(w0_ptr, (BK, 0))
-        w1_ptr = tl.advance(w1_ptr, (BK, 0))
-        w2_ptr = tl.advance(w2_ptr, (BK, 0))
-        w3_ptr = tl.advance(w3_ptr, (BK, 0))
+        x = bp.load(x_ptr, boundary_check=(0,), padding_option="zero")
+        acc0 = tl.dot(x, bp.load(w0_ptr), acc0)
+        acc1 = tl.dot(x, bp.load(w1_ptr), acc1)
+        acc2 = tl.dot(x, bp.load(w2_ptr), acc2)
+        acc3 = tl.dot(x, bp.load(w3_ptr), acc3)
+        x_ptr = bp.advance(x_ptr, (0, BK))
+        w0_ptr = bp.advance(w0_ptr, (BK, 0))
+        w1_ptr = bp.advance(w1_ptr, (BK, 0))
+        w2_ptr = bp.advance(w2_ptr, (BK, 0))
+        w3_ptr = bp.advance(w3_ptr, (BK, 0))
 
     m = (pid_m * BM + tl.arange(0, BM)).to(tl.int64)
     h = (pid_h * BH + tl.arange(0, BH)).to(tl.int64)
@@ -366,17 +367,17 @@ def _hc_gate_bptr_4acc_from_combined(
 
     total = tl.zeros((BM, BH), dtype=tl.float32)
     for s in range(4):
-        x_ptr = tl.make_block_ptr(X, (ROWS, R), (R, 1), (m0, 0), (BM, BK), (1, 0))
-        w_ptr = tl.make_block_ptr(WEIGHT + s * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
+        x_ptr = bp.make_block_ptr(X, (ROWS, R), (R, 1), (m0, 0), (BM, BK), (1, 0))
+        w_ptr = bp.make_block_ptr(WEIGHT + s * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
         acc = tl.zeros((BM, BH), dtype=tl.float32)
         for _ in range(R // BK):
             if CHECK_M:
-                x = tl.load(x_ptr, boundary_check=(0,), padding_option="zero")
+                x = bp.load(x_ptr, boundary_check=(0,), padding_option="zero")
             else:
-                x = tl.load(x_ptr)
-            acc = tl.dot(x, tl.load(w_ptr), acc)
-            x_ptr = tl.advance(x_ptr, (0, BK))
-            w_ptr = tl.advance(w_ptr, (BK, 0))
+                x = bp.load(x_ptr)
+            acc = tl.dot(x, bp.load(w_ptr), acc)
+            x_ptr = bp.advance(x_ptr, (0, BK))
+            w_ptr = bp.advance(w_ptr, (BK, 0))
         gn = tl.load(GAIN + s * H + h, mask=mh, other=0.0)[None, :]
         if BROADCAST_COMBINED:
             n = (c_ir_bc * gn).to(tl.bfloat16).to(tl.float32)

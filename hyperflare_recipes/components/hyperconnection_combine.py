@@ -12,8 +12,11 @@ from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components import triton_block_ptr as bp
+
 from b12x._lib.utils.device import get_active_sm_count
 from ignition.preparation.triton import warmup_triton
+from triton.tools.tensor_descriptor import TensorDescriptor
 
 # Bind fixed SM120 launch configurations to each kernel via single-Config autotune decorators
 # so warmup_triton and wrapped whole-forward launches share identical specialization options.
@@ -463,81 +466,81 @@ def _combine_norm_down_tiled_split4(
     g_base = stream * H
 
     # Pass 1: combine residual stream into L2-hot COMBINED and accumulate FP32 sum of squares.
-    st_ptr = tl.make_block_ptr(STATE + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK_P1), (1, 0))
-    blk_ptr = tl.make_block_ptr(BLOCK, (ROWS, H), (H, 1), (m0, 0), (BM, BK_P1), (1, 0))
-    cb_ptr = tl.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK_P1), (1, 0))
+    st_ptr = bp.make_block_ptr(STATE + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK_P1), (1, 0))
+    blk_ptr = bp.make_block_ptr(BLOCK, (ROWS, H), (H, 1), (m0, 0), (BM, BK_P1), (1, 0))
+    cb_ptr = bp.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK_P1), (1, 0))
     if FUSE_MLP:
-        sh_ptr = tl.make_block_ptr(PROJ_SHARED, (ROWS, H), (H, 1), (m0, 0), (BM, BK_P1), (1, 0))
+        sh_ptr = bp.make_block_ptr(PROJ_SHARED, (ROWS, H), (H, 1), (m0, 0), (BM, BK_P1), (1, 0))
     sq = tl.zeros((BM,), dtype=tl.float32)
     for _ in range(0, H, BK_P1):
         if CHECK_M:
-            bl = tl.load(blk_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
-            st = tl.load(st_ptr, boundary_check=(0,), padding_option="zero", eviction_policy="evict_first").to(tl.float32)
+            bl = bp.load(blk_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
+            st = bp.load(st_ptr, boundary_check=(0,), padding_option="zero", eviction_policy="evict_first").to(tl.float32)
             if FUSE_MLP:
-                sh = tl.load(sh_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
+                sh = bp.load(sh_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
                 b = (bl + (sh * sg[:, None]).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
             else:
                 b = bl
             c = tl.fma(scale[:, None], b, st).to(tl.bfloat16)
-            tl.store(cb_ptr, c, boundary_check=(0,))
+            bp.store(cb_ptr, c, boundary_check=(0,))
         else:
-            bl = tl.load(blk_ptr).to(tl.float32)
-            st = tl.load(st_ptr, eviction_policy="evict_first").to(tl.float32)
+            bl = bp.load(blk_ptr).to(tl.float32)
+            st = bp.load(st_ptr, eviction_policy="evict_first").to(tl.float32)
             if FUSE_MLP:
-                sh = tl.load(sh_ptr).to(tl.float32)
+                sh = bp.load(sh_ptr).to(tl.float32)
                 b = (bl + (sh * sg[:, None]).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
             else:
                 b = bl
             c = tl.fma(scale[:, None], b, st).to(tl.bfloat16)
-            tl.store(cb_ptr, c)
+            bp.store(cb_ptr, c)
         cf = c.to(tl.float32)
         sq += tl.sum(cf * cf, axis=1)
-        st_ptr = tl.advance(st_ptr, (0, BK_P1))
-        blk_ptr = tl.advance(blk_ptr, (0, BK_P1))
-        cb_ptr = tl.advance(cb_ptr, (0, BK_P1))
+        st_ptr = bp.advance(st_ptr, (0, BK_P1))
+        blk_ptr = bp.advance(blk_ptr, (0, BK_P1))
+        cb_ptr = bp.advance(cb_ptr, (0, BK_P1))
         if FUSE_MLP:
-            sh_ptr = tl.advance(sh_ptr, (0, BK_P1))
+            sh_ptr = bp.advance(sh_ptr, (0, BK_P1))
     inv_rms = tl.rsqrt(tl.fma(sq, 1.0 / H, EPS))
 
     pbase = (ms64 * S + stream)[:, None] * OUT_ROWS
 
     # Pass 2: normalize from L2-hot COMBINED, store NORMALIZED, and compute columns 0..BN0.
-    c_ptr = tl.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
-    n_store_ptr = tl.make_block_ptr(NORMALIZED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
-    w0_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, 0), (BK, BN0), (0, 1))
+    c_ptr = bp.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+    n_store_ptr = bp.make_block_ptr(NORMALIZED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+    w0_ptr = bp.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, 0), (BK, BN0), (0, 1))
     acc0 = tl.zeros((BM, BN0), dtype=tl.float32)
     k = tl.arange(0, BK)
     for k0 in range(0, H, BK):
         if CHECK_M:
-            c = tl.load(c_ptr, boundary_check=(0,), padding_option="zero", eviction_policy="evict_first").to(tl.float32)
+            c = bp.load(c_ptr, boundary_check=(0,), padding_option="zero", eviction_policy="evict_first").to(tl.float32)
         else:
-            c = tl.load(c_ptr, eviction_policy="evict_first").to(tl.float32)
+            c = bp.load(c_ptr, eviction_policy="evict_first").to(tl.float32)
         g = tl.load(GAIN + g_base + k0 + k).to(tl.float32)
         n = (c * inv_rms[:, None] * g[None, :]).to(tl.bfloat16)
         if CHECK_M:
-            tl.store(n_store_ptr, n, boundary_check=(0,))
+            bp.store(n_store_ptr, n, boundary_check=(0,))
         else:
-            tl.store(n_store_ptr, n)
-        n_store_ptr = tl.advance(n_store_ptr, (0, BK))
-        acc0 = tl.dot(n, tl.load(w0_ptr), acc0)
-        c_ptr = tl.advance(c_ptr, (0, BK))
-        w0_ptr = tl.advance(w0_ptr, (BK, 0))
+            bp.store(n_store_ptr, n)
+        n_store_ptr = bp.advance(n_store_ptr, (0, BK))
+        acc0 = tl.dot(n, bp.load(w0_ptr), acc0)
+        c_ptr = bp.advance(c_ptr, (0, BK))
+        w0_ptr = bp.advance(w0_ptr, (BK, 0))
     tl.store(PARTIAL + pbase + tl.arange(0, BN0)[None, :], acc0, mask=mm[:, None])
 
     if OUT_ROWS > BN0:
         c1 = tl.arange(0, 128)
         for col0 in tl.static_range(BN0, OUT_ROWS, 128):
-            n_ptr = tl.make_block_ptr(NORMALIZED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
-            w1_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, col0), (BK, 128), (0, 1))
+            n_ptr = bp.make_block_ptr(NORMALIZED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+            w1_ptr = bp.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, col0), (BK, 128), (0, 1))
             acc1 = tl.zeros((BM, 128), dtype=tl.float32)
             for k0 in range(0, H, BK):
                 if CHECK_M:
-                    n = tl.load(n_ptr, boundary_check=(0,), padding_option="zero")
+                    n = bp.load(n_ptr, boundary_check=(0,), padding_option="zero")
                 else:
-                    n = tl.load(n_ptr)
-                n_ptr = tl.advance(n_ptr, (0, BK))
-                acc1 = tl.dot(n, tl.load(w1_ptr, boundary_check=(1,), padding_option="zero"), acc1)
-                w1_ptr = tl.advance(w1_ptr, (BK, 0))
+                    n = bp.load(n_ptr)
+                n_ptr = bp.advance(n_ptr, (0, BK))
+                acc1 = tl.dot(n, bp.load(w1_ptr, boundary_check=(1,), padding_option="zero"), acc1)
+                w1_ptr = bp.advance(w1_ptr, (BK, 0))
             tl.store(
                 PARTIAL + pbase + (col0 + c1)[None, :],
                 acc1,
@@ -655,40 +658,40 @@ def _combine_norm_down_tiled_split4_no_norm(
     g_base = stream * H
 
     # Pass 1: combine residual stream into L2-hot COMBINED and accumulate FP32 sum of squares.
-    st_ptr = tl.make_block_ptr(STATE + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK_P1), (1, 0))
-    blk_ptr = tl.make_block_ptr(BLOCK, (ROWS, H), (H, 1), (m0, 0), (BM, BK_P1), (1, 0))
-    cb_ptr = tl.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK_P1), (1, 0))
+    st_ptr = bp.make_block_ptr(STATE + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK_P1), (1, 0))
+    blk_ptr = bp.make_block_ptr(BLOCK, (ROWS, H), (H, 1), (m0, 0), (BM, BK_P1), (1, 0))
+    cb_ptr = bp.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK_P1), (1, 0))
     if FUSE_MLP:
-        sh_ptr = tl.make_block_ptr(PROJ_SHARED, (ROWS, H), (H, 1), (m0, 0), (BM, BK_P1), (1, 0))
+        sh_ptr = bp.make_block_ptr(PROJ_SHARED, (ROWS, H), (H, 1), (m0, 0), (BM, BK_P1), (1, 0))
     sq = tl.zeros((BM,), dtype=tl.float32)
     for _ in range(0, H, BK_P1):
         if CHECK_M:
-            bl = tl.load(blk_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
-            st = tl.load(st_ptr, boundary_check=(0,), padding_option="zero", eviction_policy="evict_first").to(tl.float32)
+            bl = bp.load(blk_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
+            st = bp.load(st_ptr, boundary_check=(0,), padding_option="zero", eviction_policy="evict_first").to(tl.float32)
             if FUSE_MLP:
-                sh = tl.load(sh_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
+                sh = bp.load(sh_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
                 b = (bl + (sh * sg[:, None]).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
             else:
                 b = bl
             c = tl.fma(scale[:, None], b, st).to(tl.bfloat16)
-            tl.store(cb_ptr, c, boundary_check=(0,))
+            bp.store(cb_ptr, c, boundary_check=(0,))
         else:
-            bl = tl.load(blk_ptr).to(tl.float32)
-            st = tl.load(st_ptr, eviction_policy="evict_first").to(tl.float32)
+            bl = bp.load(blk_ptr).to(tl.float32)
+            st = bp.load(st_ptr, eviction_policy="evict_first").to(tl.float32)
             if FUSE_MLP:
-                sh = tl.load(sh_ptr).to(tl.float32)
+                sh = bp.load(sh_ptr).to(tl.float32)
                 b = (bl + (sh * sg[:, None]).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
             else:
                 b = bl
             c = tl.fma(scale[:, None], b, st).to(tl.bfloat16)
-            tl.store(cb_ptr, c)
+            bp.store(cb_ptr, c)
         cf = c.to(tl.float32)
         sq += tl.sum(cf * cf, axis=1)
-        st_ptr = tl.advance(st_ptr, (0, BK_P1))
-        blk_ptr = tl.advance(blk_ptr, (0, BK_P1))
-        cb_ptr = tl.advance(cb_ptr, (0, BK_P1))
+        st_ptr = bp.advance(st_ptr, (0, BK_P1))
+        blk_ptr = bp.advance(blk_ptr, (0, BK_P1))
+        cb_ptr = bp.advance(cb_ptr, (0, BK_P1))
         if FUSE_MLP:
-            sh_ptr = tl.advance(sh_ptr, (0, BK_P1))
+            sh_ptr = bp.advance(sh_ptr, (0, BK_P1))
     inv_rms = tl.rsqrt(tl.fma(sq, 1.0 / H, EPS))
     tl.store(INV_RMS + ms64 * S + stream, inv_rms, mask=mm)
 
@@ -696,19 +699,19 @@ def _combine_norm_down_tiled_split4_no_norm(
     k = tl.arange(0, BK)
     cols = tl.arange(0, BN0)
     for col0 in tl.static_range(0, OUT_ROWS, BN0):
-        c_ptr = tl.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
-        w_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, col0), (BK, BN0), (0, 1))
+        c_ptr = bp.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+        w_ptr = bp.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, col0), (BK, BN0), (0, 1))
         acc = tl.zeros((BM, BN0), dtype=tl.float32)
         for k0 in range(0, H, BK):
             if CHECK_M:
-                c = tl.load(c_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
+                c = bp.load(c_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
             else:
-                c = tl.load(c_ptr).to(tl.float32)
+                c = bp.load(c_ptr).to(tl.float32)
             g = tl.load(GAIN + g_base + k0 + k).to(tl.float32)
             n = (c * inv_rms[:, None] * g[None, :]).to(tl.bfloat16)
-            acc = tl.dot(n, tl.load(w_ptr, boundary_check=(1,), padding_option="zero", eviction_policy="evict_last"), acc)
-            c_ptr = tl.advance(c_ptr, (0, BK))
-            w_ptr = tl.advance(w_ptr, (BK, 0))
+            acc = tl.dot(n, bp.load(w_ptr, boundary_check=(1,), padding_option="zero", eviction_policy="evict_last"), acc)
+            c_ptr = bp.advance(c_ptr, (0, BK))
+            w_ptr = bp.advance(w_ptr, (BK, 0))
         tl.store(PARTIAL + pbase + (col0 + cols)[None, :], acc, mask=mm[:, None] & ((col0 + cols)[None, :] < OUT_ROWS))
 
 
@@ -948,42 +951,42 @@ def _combine_norm_down_pc_splitn_no_norm(
             else:
                 sg = tl.zeros((BM,), dtype=tl.float32)
 
-            st_ptr = tl.make_block_ptr(STATE + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK_P1), (1, 0))
-            blk_ptr = tl.make_block_ptr(BLOCK, (ROWS, H), (H, 1), (m0, 0), (BM, BK_P1), (1, 0))
-            cb_ptr = tl.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK_P1), (1, 0))
+            st_ptr = bp.make_block_ptr(STATE + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK_P1), (1, 0))
+            blk_ptr = bp.make_block_ptr(BLOCK, (ROWS, H), (H, 1), (m0, 0), (BM, BK_P1), (1, 0))
+            cb_ptr = bp.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK_P1), (1, 0))
             if FUSE_MLP:
-                sh_ptr = tl.make_block_ptr(PROJ_SHARED, (ROWS, H), (H, 1), (m0, 0), (BM, BK_P1), (1, 0))
+                sh_ptr = bp.make_block_ptr(PROJ_SHARED, (ROWS, H), (H, 1), (m0, 0), (BM, BK_P1), (1, 0))
             sq = tl.zeros((BM,), dtype=tl.float32)
             for _ in range(0, H, BK_P1):
                 if CHECK_M:
-                    bl = tl.load(blk_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
-                    st = tl.load(
+                    bl = bp.load(blk_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
+                    st = bp.load(
                         st_ptr, boundary_check=(0,), padding_option="zero", eviction_policy="evict_first"
                     ).to(tl.float32)
                     if FUSE_MLP:
-                        sh = tl.load(sh_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
+                        sh = bp.load(sh_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
                         b = (bl + (sh * sg[:, None]).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
                     else:
                         b = bl
                     c = tl.fma(scale[:, None], b, st).to(tl.bfloat16)
-                    tl.store(cb_ptr, c, boundary_check=(0,))
+                    bp.store(cb_ptr, c, boundary_check=(0,))
                 else:
-                    bl = tl.load(blk_ptr).to(tl.float32)
-                    st = tl.load(st_ptr, eviction_policy="evict_first").to(tl.float32)
+                    bl = bp.load(blk_ptr).to(tl.float32)
+                    st = bp.load(st_ptr, eviction_policy="evict_first").to(tl.float32)
                     if FUSE_MLP:
-                        sh = tl.load(sh_ptr).to(tl.float32)
+                        sh = bp.load(sh_ptr).to(tl.float32)
                         b = (bl + (sh * sg[:, None]).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
                     else:
                         b = bl
                     c = tl.fma(scale[:, None], b, st).to(tl.bfloat16)
-                    tl.store(cb_ptr, c)
+                    bp.store(cb_ptr, c)
                 cf = c.to(tl.float32)
                 sq += tl.sum(cf * cf, axis=1)
-                st_ptr = tl.advance(st_ptr, (0, BK_P1))
-                blk_ptr = tl.advance(blk_ptr, (0, BK_P1))
-                cb_ptr = tl.advance(cb_ptr, (0, BK_P1))
+                st_ptr = bp.advance(st_ptr, (0, BK_P1))
+                blk_ptr = bp.advance(blk_ptr, (0, BK_P1))
+                cb_ptr = bp.advance(cb_ptr, (0, BK_P1))
                 if FUSE_MLP:
-                    sh_ptr = tl.advance(sh_ptr, (0, BK_P1))
+                    sh_ptr = bp.advance(sh_ptr, (0, BK_P1))
             inv_rms = tl.rsqrt(tl.fma(sq, 1.0 / H, EPS))
             tl.store(INV_RMS + ms64 * S + stream, inv_rms, mask=mm)
             # Ensure all threads finish COMBINED and INV_RMS stores before thread 0 releases the slot.
@@ -1016,23 +1019,23 @@ def _combine_norm_down_pc_splitn_no_norm(
             inv_rms = tl.load(INV_RMS + ms64 * S + stream, mask=mm, other=0.0)
             pbase = (ms64 * S + stream)[:, None] * OUT_ROWS
 
-            c_ptr = tl.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
-            w_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, col0), (BK, BN0), (0, 1))
+            c_ptr = bp.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+            w_ptr = bp.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, col0), (BK, BN0), (0, 1))
             acc = tl.zeros((BM, BN0), dtype=tl.float32)
             for k0 in range(0, H, BK):
                 if CHECK_M:
-                    c = tl.load(c_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
+                    c = bp.load(c_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
                 else:
-                    c = tl.load(c_ptr).to(tl.float32)
+                    c = bp.load(c_ptr).to(tl.float32)
                 g = tl.load(GAIN + g_base + k0 + k).to(tl.float32)
                 n = (c * inv_rms[:, None] * g[None, :]).to(tl.bfloat16)
                 acc = tl.dot(
                     n,
-                    tl.load(w_ptr, boundary_check=(1,), padding_option="zero", eviction_policy="evict_last"),
+                    bp.load(w_ptr, boundary_check=(1,), padding_option="zero", eviction_policy="evict_last"),
                     acc,
                 )
-                c_ptr = tl.advance(c_ptr, (0, BK))
-                w_ptr = tl.advance(w_ptr, (BK, 0))
+                c_ptr = bp.advance(c_ptr, (0, BK))
+                w_ptr = bp.advance(w_ptr, (BK, 0))
             tl.store(
                 PARTIAL + pbase + (col0 + cols)[None, :],
                 acc,
@@ -1042,25 +1045,25 @@ def _combine_norm_down_pc_splitn_no_norm(
             # (R=256, OUT_ROWS=260), slice 1 folds that narrow tail with a 16-column dot tile.
             if (N_SPLIT == 2) and (OUT_ROWS > 2 * BN0):
                 if col_slice == 1:
-                    c_ptr = tl.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
-                    wt_ptr = tl.make_block_ptr(
+                    c_ptr = bp.make_block_ptr(COMBINED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+                    wt_ptr = bp.make_block_ptr(
                         DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, 2 * BN0), (BK, 16), (0, 1)
                     )
                     acct = tl.zeros((BM, 16), dtype=tl.float32)
                     for k0 in range(0, H, BK):
                         if CHECK_M:
-                            c = tl.load(c_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
+                            c = bp.load(c_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
                         else:
-                            c = tl.load(c_ptr).to(tl.float32)
+                            c = bp.load(c_ptr).to(tl.float32)
                         g = tl.load(GAIN + g_base + k0 + k).to(tl.float32)
                         n = (c * inv_rms[:, None] * g[None, :]).to(tl.bfloat16)
                         acct = tl.dot(
                             n,
-                            tl.load(wt_ptr, boundary_check=(1,), padding_option="zero", eviction_policy="evict_last"),
+                            bp.load(wt_ptr, boundary_check=(1,), padding_option="zero", eviction_policy="evict_last"),
                             acct,
                         )
-                        c_ptr = tl.advance(c_ptr, (0, BK))
-                        wt_ptr = tl.advance(wt_ptr, (BK, 0))
+                        c_ptr = bp.advance(c_ptr, (0, BK))
+                        wt_ptr = bp.advance(wt_ptr, (BK, 0))
                     ct = tl.arange(0, 16)
                     tl.store(
                         PARTIAL + pbase + (2 * BN0 + ct)[None, :],
@@ -1804,12 +1807,12 @@ def _embed_broadcast_down_weff(
     mm = ms < ROWS
     ms64 = ms.to(tl.int64)
 
-    e_ptr = tl.make_block_ptr(EMBED, (ROWS, H), (H, 1), (m0, 0), (BM, BK), (1, 0))
-    r0_ptr = tl.make_block_ptr(RESIDUAL + 0 * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
-    r1_ptr = tl.make_block_ptr(RESIDUAL + 1 * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
-    r2_ptr = tl.make_block_ptr(RESIDUAL + 2 * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
-    r3_ptr = tl.make_block_ptr(RESIDUAL + 3 * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
-    w_ptr = tl.make_block_ptr(W_EFF, (H, DOWN_ROWS), (1, H), (0, 0), (BK, 256), (0, 1))
+    e_ptr = bp.make_block_ptr(EMBED, (ROWS, H), (H, 1), (m0, 0), (BM, BK), (1, 0))
+    r0_ptr = bp.make_block_ptr(RESIDUAL + 0 * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+    r1_ptr = bp.make_block_ptr(RESIDUAL + 1 * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+    r2_ptr = bp.make_block_ptr(RESIDUAL + 2 * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+    r3_ptr = bp.make_block_ptr(RESIDUAL + 3 * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
+    w_ptr = bp.make_block_ptr(W_EFF, (H, DOWN_ROWS), (1, H), (0, 0), (BK, 256), (0, 1))
 
     acc = tl.zeros((BM, 256), dtype=tl.float32)
     inj0 = tl.zeros((BM,), dtype=tl.float32)
@@ -1820,31 +1823,31 @@ def _embed_broadcast_down_weff(
     k = tl.arange(0, BK)
     for k0 in range(0, H, BK):
         if CHECK_M:
-            e = tl.load(e_ptr, boundary_check=(0,), padding_option="zero")
-            tl.store(r0_ptr, e, boundary_check=(0,), eviction_policy="evict_first")
-            tl.store(r1_ptr, e, boundary_check=(0,), eviction_policy="evict_first")
-            tl.store(r2_ptr, e, boundary_check=(0,), eviction_policy="evict_first")
-            tl.store(r3_ptr, e, boundary_check=(0,), eviction_policy="evict_first")
+            e = bp.load(e_ptr, boundary_check=(0,), padding_option="zero")
+            bp.store(r0_ptr, e, boundary_check=(0,), eviction_policy="evict_first")
+            bp.store(r1_ptr, e, boundary_check=(0,), eviction_policy="evict_first")
+            bp.store(r2_ptr, e, boundary_check=(0,), eviction_policy="evict_first")
+            bp.store(r3_ptr, e, boundary_check=(0,), eviction_policy="evict_first")
         else:
-            e = tl.load(e_ptr)
-            tl.store(r0_ptr, e, eviction_policy="evict_first")
-            tl.store(r1_ptr, e, eviction_policy="evict_first")
-            tl.store(r2_ptr, e, eviction_policy="evict_first")
-            tl.store(r3_ptr, e, eviction_policy="evict_first")
+            e = bp.load(e_ptr)
+            bp.store(r0_ptr, e, eviction_policy="evict_first")
+            bp.store(r1_ptr, e, eviction_policy="evict_first")
+            bp.store(r2_ptr, e, eviction_policy="evict_first")
+            bp.store(r3_ptr, e, eviction_policy="evict_first")
         ef = e.to(tl.float32)
         sq += tl.sum(ef * ef, axis=1)
-        acc = tl.dot(e, tl.load(w_ptr, eviction_policy="evict_last"), acc)
+        acc = tl.dot(e, bp.load(w_ptr, eviction_policy="evict_last"), acc)
         wb = 256 * H + k0 + k
         inj0 += tl.sum(ef * tl.load(W_EFF + wb + 0 * H).to(tl.float32)[None, :], axis=1)
         inj1 += tl.sum(ef * tl.load(W_EFF + wb + 1 * H).to(tl.float32)[None, :], axis=1)
         inj2 += tl.sum(ef * tl.load(W_EFF + wb + 2 * H).to(tl.float32)[None, :], axis=1)
         inj3 += tl.sum(ef * tl.load(W_EFF + wb + 3 * H).to(tl.float32)[None, :], axis=1)
-        e_ptr = tl.advance(e_ptr, (0, BK))
-        r0_ptr = tl.advance(r0_ptr, (0, BK))
-        r1_ptr = tl.advance(r1_ptr, (0, BK))
-        r2_ptr = tl.advance(r2_ptr, (0, BK))
-        r3_ptr = tl.advance(r3_ptr, (0, BK))
-        w_ptr = tl.advance(w_ptr, (BK, 0))
+        e_ptr = bp.advance(e_ptr, (0, BK))
+        r0_ptr = bp.advance(r0_ptr, (0, BK))
+        r1_ptr = bp.advance(r1_ptr, (0, BK))
+        r2_ptr = bp.advance(r2_ptr, (0, BK))
+        r3_ptr = bp.advance(r3_ptr, (0, BK))
+        w_ptr = bp.advance(w_ptr, (BK, 0))
 
     inv_rms = tl.rsqrt(tl.fma(sq, 1.0 / H, EPS))
     tl.store(INV_RMS + ms64, inv_rms, mask=mm)
@@ -2060,15 +2063,32 @@ def launch_combine_only_mlp(
     return combined
 
 
+@tl.core.builtin
+def _tma_load(desc, offsets, eviction_policy, _semantic=None):
+    """``desc.load(offsets)`` carrying an L2 eviction policy ("evict_first" or "evict_last").
+
+    Triton 3.9's public descriptor load takes no cache policy; its TMA lowering accepts an L2
+    eviction priority (SM90+) and the software pipeliner preserves it.
+    """
+    policy = tl.core._CachePolicy("none", tl.core._unwrap_if_constexpr(eviction_policy))
+    return _semantic.descriptor_load(desc, offsets, policy)
+
+
+def _row_tiles(tensors, bm: int, bk: int) -> tuple[TensorDescriptor, ...]:
+    """[bm, bk] TMA descriptors over token-major activations; rows past the token count load as zero."""
+    return tuple(TensorDescriptor.from_tensor(t, [bm, bk]) for t in tensors)
+
+
 @triton.autotune(configs=[_TILED_DOWN_NO_NORM_CONFIG], key=[])
 @triton.jit(do_not_specialize=["ROWS"])
 def _ple_combine_down_factored_split4(
-    RESIDUAL,
-    CONVOLVED,
-    VALUE,
+    RES_DESC,
+    CNV_DESC,
+    VAL_DESC,
     SIG_GATE,
     GAIN,
     DOWN_W,
+    DOWN_DESC,
     OUT,
     INV_RMS,
     PARTIAL,
@@ -2100,11 +2120,7 @@ def _ple_combine_down_factored_split4(
     live_sig = sig != -1.0
     g_base = stream * H
 
-    res_ptr = tl.make_block_ptr(RESIDUAL + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
-    cnv_ptr = tl.make_block_ptr(CONVOLVED + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
-    val_ptr = tl.make_block_ptr(VALUE, (ROWS, H), (H, 1), (m0, 0), (BM, BK), (1, 0))
-    out_ptr = tl.make_block_ptr(OUT + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
-    w_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, 0), (BK, 256), (0, 1))
+    out_ptr = bp.make_block_ptr(OUT + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
 
     acc = tl.zeros((BM, 256), dtype=tl.float32)
     inj0 = tl.zeros((BM,), dtype=tl.float32)
@@ -2115,39 +2131,31 @@ def _ple_combine_down_factored_split4(
     k = tl.arange(0, BK)
     row_stride_w = S * H
 
-    for k0 in range(0, H, BK):
+    # Two stages keep the TMA buffers within two CTAs per SM.
+    for k0 in tl.range(0, H, BK, num_stages=2):
+        # TMA zero-fills rows past ROWS, so only the store needs the row bound.
+        v = VAL_DESC.load([m0, k0]).to(tl.float32)
+        gv = tl.where(live_sig[:, None], (sig[:, None] * v).to(tl.bfloat16).to(tl.float32), 0.0)
+        cv = _tma_load(CNV_DESC, [m0, stream * H + k0], "evict_first").to(tl.float32)
+        pv = (gv + cv).to(tl.bfloat16).to(tl.float32)
+        rv = _tma_load(RES_DESC, [m0, stream * H + k0], "evict_first").to(tl.float32)
+        c = (rv + pv).to(tl.bfloat16)
         if CHECK_M:
-            v = tl.load(val_ptr, boundary_check=(0,), padding_option="zero").to(tl.float32)
-            gv = tl.where(live_sig[:, None], (sig[:, None] * v).to(tl.bfloat16).to(tl.float32), 0.0)
-            cv = tl.load(cnv_ptr, boundary_check=(0,), padding_option="zero", eviction_policy="evict_first").to(tl.float32)
-            pv = (gv + cv).to(tl.bfloat16).to(tl.float32)
-            rv = tl.load(res_ptr, boundary_check=(0,), padding_option="zero", eviction_policy="evict_first").to(tl.float32)
-            c = (rv + pv).to(tl.bfloat16)
-            tl.store(out_ptr, c, boundary_check=(0,), eviction_policy="evict_first")
+            bp.store(out_ptr, c, boundary_check=(0,), eviction_policy="evict_first")
         else:
-            v = tl.load(val_ptr).to(tl.float32)
-            gv = tl.where(live_sig[:, None], (sig[:, None] * v).to(tl.bfloat16).to(tl.float32), 0.0)
-            cv = tl.load(cnv_ptr, eviction_policy="evict_first").to(tl.float32)
-            pv = (gv + cv).to(tl.bfloat16).to(tl.float32)
-            rv = tl.load(res_ptr, eviction_policy="evict_first").to(tl.float32)
-            c = (rv + pv).to(tl.bfloat16)
-            tl.store(out_ptr, c, eviction_policy="evict_first")
+            bp.store(out_ptr, c, eviction_policy="evict_first")
         cf = c.to(tl.float32)
         sq += tl.sum(cf * cf, axis=1)
         g = tl.load(GAIN + g_base + k0 + k).to(tl.float32)
         cg = (cf * g[None, :]).to(tl.bfloat16)
-        acc = tl.dot(cg, tl.load(w_ptr, eviction_policy="evict_last"), acc)
-        w_ptr = tl.advance(w_ptr, (BK, 0))
+        acc = tl.dot(cg, _tma_load(DOWN_DESC, [0, stream * H + k0], "evict_last").T, acc)
         cgf = cg.to(tl.float32)
         wb = 256 * row_stride_w + g_base + k0 + k
         inj0 += tl.sum(cgf * tl.load(DOWN_W + wb + 0 * row_stride_w).to(tl.float32)[None, :], axis=1)
         inj1 += tl.sum(cgf * tl.load(DOWN_W + wb + 1 * row_stride_w).to(tl.float32)[None, :], axis=1)
         inj2 += tl.sum(cgf * tl.load(DOWN_W + wb + 2 * row_stride_w).to(tl.float32)[None, :], axis=1)
         inj3 += tl.sum(cgf * tl.load(DOWN_W + wb + 3 * row_stride_w).to(tl.float32)[None, :], axis=1)
-        res_ptr = tl.advance(res_ptr, (0, BK))
-        cnv_ptr = tl.advance(cnv_ptr, (0, BK))
-        val_ptr = tl.advance(val_ptr, (0, BK))
-        out_ptr = tl.advance(out_ptr, (0, BK))
+        out_ptr = bp.advance(out_ptr, (0, BK))
 
     inv_rms = tl.rsqrt(tl.fma(sq, 1.0 / H, EPS))
     tl.store(INV_RMS + ms64 * S + stream, inv_rms, mask=mm)
@@ -2213,7 +2221,7 @@ def warmup_ple_combine_down_no_norm(
     inj = torch.empty((tokens, 4), dtype=torch.bfloat16, device=device)
     warmup_triton(
         _ple_combine_down_factored_split4.fn,
-        (res, cnv, val, sig, norm_gain, down_weight, out, ir, part, tokens),
+        (*_row_tiles((res, cnv, val), bm, bk), sig, norm_gain, down_weight, TensorDescriptor.from_tensor(down_weight, [256, bk]), out, ir, part, tokens),
         cn_grid,
         num_warps=_TILED_DOWN_NO_NORM_CONFIG.num_warps,
         num_stages=_TILED_DOWN_NO_NORM_CONFIG.num_stages,
@@ -2297,7 +2305,10 @@ def launch_ple_combine_down_no_norm(
     bottleneck = torch.empty((expected_tokens, 256), dtype=torch.bfloat16, device=dev)
     next_inj = torch.empty((expected_tokens, 4), dtype=torch.bfloat16, device=dev)
     torch.library.wrap_triton(_ple_combine_down_factored_split4)[cn_grid](
-        residual, convolved, value, sig_gate, norm_gain, down_weight, out, inv_rms, partial, expected_tokens, **cn_options,
+        *_row_tiles((residual, convolved, value), cn_options["BM"], cn_options["BK"]),
+        sig_gate, norm_gain, down_weight,
+        TensorDescriptor.from_tensor(down_weight, [256, cn_options["BK"]]),
+        out, inv_rms, partial, expected_tokens, **cn_options,
     )
     torch.library.wrap_triton(_reduce_down_partial_silu)[red_grid](
         partial, bottleneck, next_inj, expected_tokens, **red_options,
