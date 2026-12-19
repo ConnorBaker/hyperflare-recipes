@@ -254,7 +254,7 @@ RECIPE = Recipe(
             max_draft_tokens=7,
             token_capacity=64,
         ),
-        vision=VisionParameters(),
+        vision=VisionParameters(separable_encoder=True),
     ),
 )
 
