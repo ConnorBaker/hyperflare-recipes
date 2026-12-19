@@ -615,8 +615,21 @@ def test_mtp_tp2_sharded_parity_real_weights(mtp_bundle) -> None:
     cfg: Mistral5Config = mtp_bundle["config"]
     device: torch.device = mtp_bundle["device"]
     tok_embeddings: torch.Tensor = mtp_bundle["tok_embeddings"]
-    mtp_tp1: PreparedMistral5MTP = mtp_bundle["mtp"]
-    pool_tp1: MTPPool = mtp_bundle["pool"]
+    # Auto activation mode selects projection kernels by per-rank shape, so TP1 and TP2 lanes can run different
+    # kernels; quantized execution in both isolates the disjoint TP2 reductions this test covers.
+    pool_tp1 = MTPPool.allocate(4, device=device, head_dim=cfg.head_dim)
+    mtp_tp1 = PreparedMistral5MTP(
+        cfg,
+        mtp_bundle["mtp_weights"],
+        tok_embeddings,
+        mtp_bundle["lm_head"],
+        pool_tp1,
+        max_batch_size=1,
+        max_prefill_tokens=64,
+        max_pages_per_seq=4,
+        activation_mode="quantized",
+        name="mistral5.mtp.tp1.quantized",
+    )
 
     # Prepare TP1 reference rollout output.
     prefix_len = 8
@@ -700,6 +713,7 @@ def test_mtp_tp2_sharded_parity_real_weights(mtp_bundle) -> None:
             shard=TensorParallelShard(r, 2),
             all_reduce=make_all_reduce(r),
             vocab_all_gather=make_vocab_gather(r),
+            activation_mode="quantized",
             name=f"mistral5.mtp.tp2.r{r}",
         )
         for r in (0, 1)
@@ -741,6 +755,7 @@ def test_mtp_tp2_sharded_parity_real_weights(mtp_bundle) -> None:
     finally:
         for m in mtps_tp2:
             m.close()
+        mtp_tp1.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1524,7 +1539,9 @@ def test_mtp_rightsized_decode_and_absorb_lanes_real_weights(mtp_bundle) -> None
         pre_val_cos = F.cosine_similarity(
             pool_rs.value_cache[:4].float().flatten(), pool_ref.value_cache[:4].float().flatten(), dim=0
         ).item()
-        assert pre_key_cos > 0.99999 and pre_val_cos > 0.99999, (
+        # The right-sized absorb lane (16 rows) runs the auto A16 projection while the reference absorbs through
+        # its quantized prefill lane, matching the compact-versus-full absorb tolerance.
+        assert pre_key_cos > 0.997 and pre_val_cos > 0.997, (
             f"Absorbed KV cache diverged before rollout: k={pre_key_cos}, v={pre_val_cos}"
         )
 
@@ -1543,7 +1560,7 @@ def test_mtp_rightsized_decode_and_absorb_lanes_real_weights(mtp_bundle) -> None
         val_cos = F.cosine_similarity(
             pool_rs.value_cache[:4].float().flatten(), pool_ref.value_cache[:4].float().flatten(), dim=0
         ).item()
-        assert key_cos > 0.9998 and val_cos > 0.9998, f"Post-rollout KV cache diverged: k={key_cos}, v={val_cos}"
+        assert key_cos > 0.997 and val_cos > 0.997, f"Post-rollout KV cache diverged: k={key_cos}, v={val_cos}"
         step_floors = (0.9999, 0.9985, 0.9965)
         for step, floor in enumerate(step_floors):
             step_cos = F.cosine_similarity(

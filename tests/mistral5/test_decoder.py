@@ -500,107 +500,119 @@ def test_real_block3_sparse_mqa_dsa_moe_and_long_context() -> None:
             workspace=ws_ovl.main, moe_workspace=ws_ovl.moe,
             stream_overlap=True, compute_logits=False, name="b3.overlap",
         )
-        session.freeze()
-        arena_mqa.finalize()
-        arena_mqa.freeze()
-        arena_moe.finalize()
-        arena_moe.freeze()
-        ws_ser.finalize()
-        ws_ser.freeze()
-        ws_ovl.finalize()
-        ws_ovl.freeze()
+        try:
+            session.freeze()
+            arena_mqa.finalize()
+            arena_mqa.freeze()
+            arena_moe.finalize()
+            arena_moe.freeze()
+            ws_ser.finalize()
+            ws_ser.freeze()
+            ws_ovl.finalize()
+            ws_ovl.freeze()
 
-        # (a) Isolated Sparse MQA + FP8 block-128 KV + DSA: prefill (32) + decode (32..35) vs reference.
-        pool.clear_for_preparation()
-        ref_mqa36, _ = sparse_mqa_layer_ref(x36, raw_attn, cfg)
+            # (a) Isolated Sparse MQA + FP8 block-128 KV + DSA: prefill (32) + decode (32..35) vs reference.
+            pool.clear_for_preparation()
+            ref_mqa36, _ = sparse_mqa_layer_ref(x36, raw_attn, cfg)
 
-        meta_pre.page_table[0, 0] = 0
-        meta_pre.request_ids.zero_()
-        meta_pre.positions.copy_(torch.arange(32, dtype=torch.int64, device=device))
-        meta_pre.slots.copy_(torch.arange(32, dtype=torch.int64, device=device))
-        meta_pre.cache_lengths.copy_(torch.arange(1, 33, dtype=torch.int32, device=device))
-        out_mqa_pre = mqa_pre(x36[:32].contiguous()).clone()
-        assert _cosine(out_mqa_pre, ref_mqa36[:32]) > 0.998
+            meta_pre.page_table[0, 0] = 0
+            meta_pre.request_ids.zero_()
+            meta_pre.positions.copy_(torch.arange(32, dtype=torch.int64, device=device))
+            meta_pre.slots.copy_(torch.arange(32, dtype=torch.int64, device=device))
+            meta_pre.cache_lengths.copy_(torch.arange(1, 33, dtype=torch.int32, device=device))
+            out_mqa_pre = mqa_pre(x36[:32].contiguous()).clone()
+            assert _cosine(out_mqa_pre, ref_mqa36[:32]) > 0.998
 
-        dec_outs = []
-        for step in range(32, 36):
-            meta_dec.page_table[0, 0] = 0
-            meta_dec.token_page_table[0, 0] = 0
+            dec_outs = []
+            for step in range(32, 36):
+                meta_dec.page_table[0, 0] = 0
+                meta_dec.token_page_table[0, 0] = 0
+                meta_dec.request_ids[0] = 0
+                meta_dec.positions[0] = step
+                meta_dec.slots[0] = step
+                meta_dec.cache_lengths[0] = step + 1
+                dec_outs.append(mqa_dec(x36[step : step + 1].contiguous()).clone())
+            out_mqa_dec = torch.cat(dec_outs, dim=0)
+            assert _cosine(out_mqa_dec, ref_mqa36[32:]) > 0.998
+
+            # (b) Long-context (>2048 tokens) sparse selection & decode check (L=2304, topk=2048).
+            pool.clear_for_preparation()
+            long_len = 2304  # 36 pages of 64 tokens (> 2048 topk threshold)
+            x_long = torch.randn((long_len, cfg.dim), dtype=torch.bfloat16, device=device) * 0.3
+            meta_pre.page_table[0, :36].copy_(torch.arange(36, dtype=torch.int32, device=device))
+            for start in range(0, long_len, 32):
+                pos = torch.arange(start, start + 32, dtype=torch.int64, device=device)
+                meta_pre.positions.copy_(pos)
+                meta_pre.slots.copy_(pos)
+                meta_pre.cache_lengths.copy_((pos + 1).to(torch.int32))
+                mqa_pre(x_long[start : start + 32].contiguous())
+
+            x_q_long = torch.randn((1, cfg.dim), dtype=torch.bfloat16, device=device) * 0.3
+            meta_dec.page_table[0, :37].copy_(torch.arange(37, dtype=torch.int32, device=device))
+            meta_dec.token_page_table[0, :37].copy_(torch.arange(37, dtype=torch.int32, device=device))
             meta_dec.request_ids[0] = 0
-            meta_dec.positions[0] = step
-            meta_dec.slots[0] = step
-            meta_dec.cache_lengths[0] = step + 1
-            dec_outs.append(mqa_dec(x36[step : step + 1].contiguous()).clone())
-        out_mqa_dec = torch.cat(dec_outs, dim=0)
-        assert _cosine(out_mqa_dec, ref_mqa36[32:]) > 0.998
+            meta_dec.positions[0] = long_len
+            meta_dec.slots[0] = long_len
+            meta_dec.cache_lengths[0] = long_len + 1
+            out_long_dec = mqa_dec(x_q_long).clone()
+            assert mqa_dec.last_selected_positions is not None
+            sel_long = mqa_dec.last_selected_positions[0].clone()
+            assert sel_long.shape == (2048,)
+            assert int((sel_long >= 0).sum().item()) == 2048
+            assert int(sel_long.max().item()) <= long_len
 
-        # (b) Long-context (>2048 tokens) sparse selection & decode check (L=2304, topk=2048).
-        pool.clear_for_preparation()
-        long_len = 2304  # 36 pages of 64 tokens (> 2048 topk threshold)
-        x_long = torch.randn((long_len, cfg.dim), dtype=torch.bfloat16, device=device) * 0.3
-        meta_pre.page_table[0, :36].copy_(torch.arange(36, dtype=torch.int32, device=device))
-        for start in range(0, long_len, 32):
-            pos = torch.arange(start, start + 32, dtype=torch.int64, device=device)
-            meta_pre.positions.copy_(pos)
-            meta_pre.slots.copy_(pos)
-            meta_pre.cache_lengths.copy_((pos + 1).to(torch.int32))
-            mqa_pre(x_long[start : start + 32].contiguous())
+            x_long_all = torch.cat((x_long, x_q_long), dim=0)
+            ref_topk_long, ref_scores_long = dsa_indexer_ref(x_long_all, raw_idx, cfg.dsa)
+            # Many reference scores tie at exactly zero around rank 2048, and FP8 query rounding moves near-zero
+            # scores across it, so exact index-set recall depends on tie order. Compare scores instead: selections
+            # must score at least the reference rank-2048 score and capture the reference top-2048 score mass.
+            ref_row = ref_scores_long[-1].float()
+            ref_top = torch.topk(ref_row, 2048).values
+            sel_scores = ref_row[sel_long.long()]
+            tie_recall = float((sel_scores >= ref_top[-1]).float().mean().item())
+            mass = float((sel_scores.sum() / ref_top.sum()).item())
+            assert tie_recall > 0.99 and mass > 0.999, (
+                f"Long-context (>2048) DSA top-2048 selection: tie-aware recall={tie_recall:.4f}, "
+                f"score mass={mass:.6f}"
+            )
 
-        x_q_long = torch.randn((1, cfg.dim), dtype=torch.bfloat16, device=device) * 0.3
-        meta_dec.page_table[0, :37].copy_(torch.arange(37, dtype=torch.int32, device=device))
-        meta_dec.token_page_table[0, :37].copy_(torch.arange(37, dtype=torch.int32, device=device))
-        meta_dec.request_ids[0] = 0
-        meta_dec.positions[0] = long_len
-        meta_dec.slots[0] = long_len
-        meta_dec.cache_lengths[0] = long_len + 1
-        out_long_dec = mqa_dec(x_q_long).clone()
-        assert mqa_dec.last_selected_positions is not None
-        sel_long = mqa_dec.last_selected_positions[0].clone()
-        assert sel_long.shape == (2048,)
-        assert int((sel_long >= 0).sum().item()) == 2048
-        assert int(sel_long.max().item()) <= long_len
+            same_topk = ref_topk_long.clone()
+            same_topk[-1] = sel_long
+            ref_long_same, _ = sparse_mqa_layer_ref(
+                x_long_all, raw_attn, cfg, has_indexer=False, topk_indices=same_topk,
+            )
+            assert _cosine(out_long_dec[0], ref_long_same[-1]) > 0.997
 
-        x_long_all = torch.cat((x_long, x_q_long), dim=0)
-        ref_topk_long, _ = dsa_indexer_ref(x_long_all, raw_idx, cfg.dsa)
-        recall = len(set(ref_topk_long[-1].cpu().tolist()) & set(sel_long.cpu().tolist())) / 2048.0
-        assert recall > 0.99, f"Long-context (>2048) DSA top-2048 recall={recall:.4f}"
+            # (c) Isolated Shortcut Latent MoE (W4A8 clamped_relu2 + MXFP8 shared) vs latent_moe_ref.
+            routed_out, shared_out = moe_op(x_sc32, x32)
+            ref_routed, ref_shared = latent_moe_ref(
+                x32, x_sc32, raw_b3, cfg.moe,
+                clamp_scale=cfg.squared_relu_tanh_clamp_scale, norm_eps=cfg.norm_eps,
+            )
+            assert _cosine(routed_out, ref_routed) > 0.995, f"Routed MoE cosine={_cosine(routed_out, ref_routed)}"
+            assert _cosine(shared_out, ref_shared) > 0.999, f"Shared MLP cosine={_cosine(shared_out, ref_shared)}"
 
-        same_topk = ref_topk_long.clone()
-        same_topk[-1] = sel_long
-        ref_long_same, _ = sparse_mqa_layer_ref(
-            x_long_all, raw_attn, cfg, has_indexer=False, topk_indices=same_topk,
-        )
-        assert _cosine(out_long_dec[0], ref_long_same[-1]) > 0.997
+            # (d) Full Block 3 side-stream overlap (stream_overlap=True) vs serial (stream_overlap=False) & reference.
+            pool.clear_for_preparation()
+            meta_ser.populate_single_sequence(list(range(16)), start_pos=0, state_slot=1)
+            dec_ser.forward_embeddings(emb16)
+            streams_ser = dec_ser.scratch.streams.clone()
 
-        # (c) Isolated Shortcut Latent MoE (W4A8 clamped_relu2 + MXFP8 shared) vs latent_moe_ref.
-        routed_out, shared_out = moe_op(x_sc32, x32)
-        ref_routed, ref_shared = latent_moe_ref(
-            x32, x_sc32, raw_b3, cfg.moe,
-            clamp_scale=cfg.squared_relu_tanh_clamp_scale, norm_eps=cfg.norm_eps,
-        )
-        assert _cosine(routed_out, ref_routed) > 0.995, f"Routed MoE cosine={_cosine(routed_out, ref_routed)}"
-        assert _cosine(shared_out, ref_shared) > 0.999, f"Shared MLP cosine={_cosine(shared_out, ref_shared)}"
+            pool.clear_for_preparation()
+            meta_ovl.populate_single_sequence(list(range(16)), start_pos=0, state_slot=1)
+            dec_ovl.forward_embeddings(emb16)
+            streams_ovl = dec_ovl.scratch.streams.clone()
 
-        # (d) Full Block 3 side-stream overlap (stream_overlap=True) vs serial (stream_overlap=False) & reference.
-        pool.clear_for_preparation()
-        meta_ser.populate_single_sequence(list(range(16)), start_pos=0, state_slot=1)
-        dec_ser.forward_embeddings(emb16)
-        streams_ser = dec_ser.scratch.streams.clone()
+            assert _cosine(streams_ovl, streams_ser) > 0.999999
+            assert float((streams_ovl - streams_ser).abs().max().item()) <= 1e-2
 
-        pool.clear_for_preparation()
-        meta_ovl.populate_single_sequence(list(range(16)), start_pos=0, state_slot=1)
-        dec_ovl.forward_embeddings(emb16)
-        streams_ovl = dec_ovl.scratch.streams.clone()
+            streams_ref = emb16.unsqueeze(1).expand(-1, 3, -1).contiguous()
+            streams_ref, _ = fused_block_ref(streams_ref, block3_w.spec, raw_b3, raw_b3, cfg)
+            assert _cosine(streams_ovl, streams_ref) > 0.998
+        finally:
+            dec_ser.close()
+            dec_ovl.close()
 
-        assert _cosine(streams_ovl, streams_ser) > 0.999999
-        assert float((streams_ovl - streams_ser).abs().max().item()) <= 1e-2
-
-        streams_ref = emb16.unsqueeze(1).expand(-1, 3, -1).contiguous()
-        streams_ref, _ = fused_block_ref(streams_ref, block3_w.spec, raw_b3, raw_b3, cfg)
-        assert _cosine(streams_ovl, streams_ref) > 0.998
-
-    dec_ser.close()
-    dec_ovl.close()
     del dec_ser, dec_ovl, mini_weights, moe_op, mqa_pre, mqa_dec, block3_w, raw_b3, pool
     _cleanup_cuda()
 
